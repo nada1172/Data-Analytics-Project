@@ -18,7 +18,7 @@
 # ---- 0. Setup --------------------------------------------------------
 
 # Install any missing package, then load all of them
-pkgs <- c("caret", "ranger", "pROC", "ggplot2", "dplyr", "tidyr")
+pkgs <- c("ranger", "pROC", "ggplot2", "dplyr", "tidyr")
 missing_pkgs <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
 if (length(missing_pkgs) > 0) install.packages(missing_pkgs)
 invisible(lapply(pkgs, library, character.only = TRUE))
@@ -61,8 +61,7 @@ if (length(not_found) > 0) {
 
 # ---- 2. Prepare the target ------------------------------------------
 
-# caret needs the target as a factor with valid names.
-# "high" is placed first, so caret treats it as the positive class.
+# Keep high as the positive class for evaluation.
 df$income_class <- factor(
   ifelse(as.integer(as.character(df$income)) == 1, "high", "low"),
   levels = c("high", "low")
@@ -79,15 +78,8 @@ for (col in features) {
 # We keep the original split from UCI: adult.data = train, adult.test = test.
 # This is the same training subset used for the logistic regression in Part 2.
 # The test set is NOT touched until the final evaluation (step 7).
-if ("source" %in% names(df)) {
-  is_train <- tolower(df$source) == "train"
-} else {
-  # Fallback if the 'source' column was not saved: stratified 2/3 - 1/3
-  # split (about the same ratio as the original UCI files)
-  message("No 'source' column found - using a stratified random split.")
-  is_train <- seq_len(nrow(df)) %in%
-    createDataPartition(df$income_class, p = 2/3, list = FALSE)
-}
+stopifnot("source" %in% names(df), all(df$source %in% c("train", "test")))
+is_train <- df$source == "train"
 train_df <- df[is_train,  c(features, "income_class")]
 test_df  <- df[!is_train, c(features, "income_class")]
 
@@ -101,77 +93,71 @@ cat("Share of >50K - train:", round(mean(train_df$income_class == "high"), 3),
 # 5-fold CV: the training data is cut into 5 parts. Each time the model
 # learns from 4 parts and is scored on the 5th, five times in total.
 # Both models use the SAME folds, so the comparison is fair.
-folds <- createFolds(train_df$income_class, k = 5, returnTrain = TRUE)
-
-ctrl <- trainControl(
-  method          = "cv",
-  number          = 5,
-  index           = folds,
-  classProbs      = TRUE,              # we need probabilities for ROC-AUC
-  summaryFunction = twoClassSummary,   # reports ROC, Sensitivity, Specificity
-  savePredictions = "final"            # keep out-of-fold predictions (step 6)
-)
-
-# The classes are imbalanced (~24% earn >50K), so we pick the best model
-# by ROC-AUC instead of accuracy.
-
-
-# ---- 5a. Baseline: Logistic Regression ------------------------------
-
-# Standardization (center + scale) is done INSIDE each CV fold by caret,
-# so the mean and SD always come from training data only (no data leakage).
-log_model <- train(
-  income_class ~ .,
-  data       = train_df,
-  method     = "glm",
-  family     = "binomial",
-  preProcess = c("center", "scale"),
-  metric     = "ROC",
-  trControl  = ctrl
-)
-
-
-# ---- 5b. Main model: Random Forest + hyperparameter tuning ----------
-
-# Hyperparameters we tune (grid search):
-#   mtry          -> how many features each tree may look at per split
-#   min.node.size -> smallest group allowed at the end of a branch
-#                    (bigger = simpler trees, less overfitting)
-# Trees do not need standardized inputs, so no preProcess here.
-rf_grid <- expand.grid(
-  mtry          = c(3, 6, 10, 15),
-  splitrule     = "gini",
-  min.node.size = c(1, 10, 25)
-)
-
-rf_model <- train(
-  income_class ~ .,
-  data       = train_df,
-  method     = "ranger",
-  metric     = "ROC",
-  trControl  = ctrl,
-  tuneGrid   = rf_grid,
-  num.trees  = 300,
-  importance = "impurity"   # needed for the feature importance plot
-)
-
-cat("\nBest Random Forest settings:\n")
-print(rf_model$bestTune)
-
-# Save every combination that was tried (table for the report)
-cv_results <- rf_model$results %>%
-  select(mtry, min.node.size, ROC, Sens, Spec, ROCSD) %>%
-  arrange(desc(ROC))
-write.csv(cv_results, "results/cv_tuning_results.csv", row.names = FALSE)
-
-# Compare both models on the CV folds
-cv_compare <- resamples(list(Logistic = log_model, RandomForest = rf_model))
-cv_summary <- summary(cv_compare)
+# Stratified validation indices, shared by both models.
+fold_id <- integer(nrow(train_df))
+for (cl in levels(train_df$income_class)) {
+  idx <- which(train_df$income_class == cl)
+  fold_id[idx] <- sample(rep(seq_len(5), length.out = length(idx)))
+}
+folds <- lapply(seq_len(5), function(k) which(fold_id == k))
+# Use training-defined dummy columns, as in the original formula interface.
+x <- model.matrix(~ ., train_df[, features, drop = FALSE])[, -1, drop = FALSE]
+xt <- model.matrix(~ ., test_df[, features, drop = FALSE],
+                   contrasts.arg = attr(model.matrix(~ ., train_df[, features, drop = FALSE]), "contrasts"))[, -1, drop = FALSE]
+stopifnot(identical(colnames(x), colnames(xt)))
+original_names <- colnames(x)
+colnames(x) <- colnames(xt) <- make.names(colnames(x), unique = TRUE)
+y <- train_df$income_class
+score <- function(p, actual) {
+  c(ROC = as.numeric(pROC::auc(pROC::roc(actual, p, levels = c("low", "high"), direction = "<", quiet = TRUE))),
+    Sens = mean(p[actual == "high"] >= .5), Spec = mean(p[actual == "low"] < .5))
+}
+fit_log <- function(x, y) {
+  center <- colMeans(x); spread <- apply(x, 2, stats::sd)
+  spread[spread == 0] <- 1
+  z <- scale(x, center, spread)
+  list(model = glm(y ~ ., data = data.frame(y = as.integer(y == "high"), z), family = binomial()), center = center, spread = spread)
+}
+pred_log <- function(fit, x) {
+  as.numeric(predict(fit$model, newdata = data.frame(scale(x, fit$center, fit$spread)), type = "response"))
+}
+log_cv <- t(vapply(folds, function(v) {
+  tr <- setdiff(seq_len(nrow(x)), v)
+  score(pred_log(fit_log(x[tr, , drop = FALSE], y[tr]), x[v, , drop = FALSE]), y[v])
+}, numeric(3)))
+log_model <- fit_log(x, y)
+rf_grid <- expand.grid(mtry = c(3, 6, 10, 15), splitrule = "gini", min.node.size = c(1, 10, 25), stringsAsFactors = FALSE)
+fit_rf <- function(x, y, grid, seed, importance = "none") {
+  ranger::ranger(x = as.data.frame(x), y = y, probability = TRUE,
+    mtry = grid$mtry, min.node.size = grid$min.node.size,
+    splitrule = "gini", num.trees = 300, importance = importance,
+    seed = seed, num.threads = 2)
+}
+rf_oof <- vector("list", nrow(rf_grid)); rf_cv <- vector("list", nrow(rf_grid))
+for (i in seq_len(nrow(rf_grid))) {
+  cat("Random Forest tuning:", i, "/", nrow(rf_grid), "\n"); flush.console()
+  p <- numeric(nrow(x))
+  scores <- t(vapply(seq_along(folds), function(k) {
+    v <- folds[[k]]; tr <- setdiff(seq_len(nrow(x)), v)
+    fit <- fit_rf(x[tr, , drop = FALSE], y[tr], rf_grid[i, ], 2026 + i * 10 + k)
+    p[v] <<- predict(fit, data = as.data.frame(x[v, , drop = FALSE]))$predictions[, "high"]
+    score(p[v], y[v])
+  }, numeric(3)))
+  rf_oof[[i]] <- p; rf_cv[[i]] <- scores
+}
+cv_results <- cbind(rf_grid, do.call(rbind, lapply(rf_cv, function(z) {
+  data.frame(ROC = mean(z[, "ROC"]), Sens = mean(z[, "Sens"]), Spec = mean(z[, "Spec"]), ROCSD = stats::sd(z[, "ROC"]))
+})))
+best <- which.max(cv_results$ROC)
+rf_model <- fit_rf(x, y, rf_grid[best, ], 2026, "impurity")
+cat("\nBest Random Forest settings:\n"); print(rf_grid[best, ])
+write.csv(cv_results[order(-cv_results$ROC), c("mtry", "min.node.size", "ROC", "Sens", "Spec", "ROCSD")], "results/cv_tuning_results.csv", row.names = FALSE)
+cv_summary <- rbind(Logistic = colMeans(log_cv), RandomForest = colMeans(rf_cv[[best]]))
 capture.output(cv_summary, file = "results/cv_model_comparison.txt")
 print(cv_summary)
 
 # Figure 11: tuning results
-fig11 <- ggplot(rf_model$results,
+fig11 <- ggplot(cv_results,
                 aes(x = mtry, y = ROC,
                     linetype = factor(min.node.size),
                     shape    = factor(min.node.size))) +
@@ -201,7 +187,7 @@ f1_score <- function(pred, actual) {
   2 * precision * recall / (precision + recall)
 }
 
-oof <- rf_model$pred   # already filtered to the best tune ("final")
+oof <- data.frame(high = rf_oof[[best]], obs = y)
 thresholds <- seq(0.10, 0.90, by = 0.05)
 threshold_scores <- data.frame(
   threshold = thresholds,
@@ -232,31 +218,29 @@ ggsave("figures/fig12_threshold_f1.png", fig12, width = 7, height = 4.5, dpi = 3
 # ---- 7. Final evaluation on the test set ----------------------------
 
 # Probability of "high" for every test row
-prob_log <- predict(log_model, newdata = test_df, type = "prob")$high
-prob_rf  <- predict(rf_model,  newdata = test_df, type = "prob")$high
+prob_log <- pred_log(log_model, xt)
+prob_rf  <- predict(rf_model, data = as.data.frame(xt))$predictions[, "high"]
 actual   <- test_df$income_class
 
 to_class <- function(prob, t) factor(ifelse(prob >= t, "high", "low"),
                                      levels = c("high", "low"))
 
-# One row of metrics for one model + threshold
+# Compute the same metrics directly from the confusion matrix.
+confusion <- function(pred, actual) {
+  table(Prediction = pred, Reference = actual)
+}
 evaluate <- function(name, prob, t) {
-  cm  <- confusionMatrix(to_class(prob, t), actual,
-                         positive = "high", mode = "everything")
-  auc <- as.numeric(auc(roc(actual, prob, levels = c("low", "high"),
-                            direction = "<", quiet = TRUE)))
-  data.frame(
-    Model             = name,
-    Threshold         = t,
-    Accuracy          = cm$overall["Accuracy"],
-    Balanced_Accuracy = cm$byClass["Balanced Accuracy"],
-    Precision         = cm$byClass["Precision"],
-    Recall            = cm$byClass["Recall"],
-    F1                = cm$byClass["F1"],
-    ROC_AUC           = auc,
-    Kappa             = cm$overall["Kappa"],
-    row.names = NULL
-  )
+  cm <- confusion(to_class(prob, t), actual)
+  tp <- cm["high", "high"]; fp <- cm["high", "low"]
+  fn <- cm["low", "high"]; tn <- cm["low", "low"]
+  n <- sum(cm); acc <- (tp + tn) / n
+  pe <- sum(rowSums(cm) * colSums(cm)) / n^2
+  precision <- if (tp + fp == 0) NA_real_ else tp / (tp + fp)
+  recall <- tp / (tp + fn)
+  data.frame(Model = name, Threshold = t, Accuracy = acc,
+    Balanced_Accuracy = (recall + tn / (tn + fp)) / 2,
+    Precision = precision, Recall = recall, F1 = 2 * tp / (2 * tp + fp + fn),
+    ROC_AUC = unname(score(prob, actual)["ROC"]), Kappa = (acc - pe) / (1 - pe))
 }
 
 test_metrics <- rbind(
@@ -274,12 +258,11 @@ cat("\nAlways predicting <=50K would give accuracy:",
     round(mean(actual == "low"), 4), "\n")
 
 # Full confusion matrix of the final model, saved as text
-cm_final <- confusionMatrix(to_class(prob_rf, best_threshold), actual,
-                            positive = "high", mode = "everything")
-capture.output(cm_final, file = "results/confusion_matrix_rf.txt")
-
+cm_final <- confusion(to_class(prob_rf, best_threshold), actual)
+capture.output(cm_final, evaluate("Random Forest", prob_rf, best_threshold),
+               mcnemar.test(cm_final), file = "results/confusion_matrix_rf.txt")
 # Figure 13: confusion matrix of the final model
-cm_df <- as.data.frame(cm_final$table)
+cm_df <- as.data.frame(cm_final)
 fig13 <- ggplot(cm_df, aes(Reference, Prediction, fill = Freq)) +
   geom_tile(color = "white", linewidth = 1) +
   geom_text(aes(label = format(Freq, big.mark = ",")), size = 5) +
@@ -315,8 +298,8 @@ fig14 <- ggplot(roc_df, aes(FPR, TPR, color = Model)) +
 ggsave("figures/fig14_roc_curves.png", fig14, width = 6, height = 6.5, dpi = 300, bg = "white")
 
 # Figure 15: top 15 most important features
-importance_df <- varImp(rf_model, scale = TRUE)$importance
-importance_df$Feature <- rownames(importance_df)
+imp <- rf_model$variable.importance
+importance_df <- data.frame(Feature = original_names[match(names(imp), colnames(x))], Overall = 100 * imp / max(imp))
 importance_df <- importance_df %>%
   arrange(desc(Overall)) %>%
   head(15)
